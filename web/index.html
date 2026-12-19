@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Personal Task Monitor AI Agent</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <div>
+        <h1>Personal Task Monitor AI</h1>
+        <p class="subtitle">Asia/Kolkata &middot; 1-min SQL Monitor &middot; Gemini Assistant</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <span id="ist-clock" class="badge">IST --:--</span>
+      <button id="btn-daily" class="btn btn-secondary">8 AM Summary</button>
+      <button id="btn-weekly" class="btn btn-secondary">Weekly Report</button>
+      <button id="btn-monitor" class="btn btn-secondary">Check Alerts</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="quick-add-card">
+      <form id="nl-form" class="nl-form">
+        <input
+          id="nl-input"
+          type="text"
+          placeholder='Try: "Remind me to submit the lab record Friday 5pm"'
+          required
+        />
+        <button type="submit" class="btn btn-primary">Add with AI</button>
+        <button type="button" id="btn-open-modal" class="btn btn-outline">+ Manual Task</button>
+      </form>
+      <p id="nl-feedback" class="feedback"></p>
+    </section>
+
+    <div class="grid">
+      <section class="tasks-panel card">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="today">Today</button>
+          <button class="tab" data-tab="upcoming">Upcoming</button>
+          <button class="tab" data-tab="overdue">Overdue</button>
+          <button class="tab" data-tab="completed">Completed</button>
+        </div>
+        <div id="task-list" class="task-list">
+          <p class="empty">Loading tasks...</p>
+        </div>
+      </section>
+
+      <aside class="side-panel">
+        <section class="card chat-card">
+          <h2>AI Task Chat</h2>
+          <div id="chat-log" class="chat-log">
+            <div class="msg bot">Ask me "What's pending today?" or "Reschedule my math assignment to Monday".</div>
+          </div>
+          <form id="chat-form" class="chat-form">
+            <input id="chat-input" type="text" placeholder="Ask or command..." required />
+            <button type="submit" class="btn btn-primary">Send</button>
+          </form>
+        </section>
+
+        <section class="card report-card">
+          <h2 id="report-title">Briefing &amp; Alerts</h2>
+          <pre id="report-output" class="report-output">Click "8 AM Summary", "Weekly Report", or "Check Alerts" above.</pre>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <div id="task-modal" class="modal hidden">
+    <div class="modal-content">
+      <h2 id="modal-title">New Task</h2>
+      <form id="task-form">
+        <input type="hidden" id="task-id" />
+        <label>Title
+          <input type="text" id="field-title" required />
+        </label>
+        <label>Description
+          <textarea id="field-desc" rows="2"></textarea>
+        </label>
+        <div class="row">
+          <label>Priority
+            <select id="field-priority">
+              <option value="low">Low</option>
+              <option value="med" selected>Medium</option>
+              <option value="high">High</option>
+            </select>
+          </label>
+          <label>Status
+            <select id="field-status">
+              <option value="pending" selected>Pending</option>
+              <option value="in-progress">In Progress</option>
+              <option value="done">Done</option>
+            </select>
+          </label>
+        </div>
+        <label>Due Date (IST)
+          <input type="datetime-local" id="field-due" />
+        </label>
+        <div class="modal-actions">
+          <button type="button" id="btn-close-modal" class="btn btn-outline">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Task</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
