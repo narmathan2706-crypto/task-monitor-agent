@@ -9,6 +9,7 @@ from typing import Optional
 
 from dotenv import load_dotenv, set_key
 from telegram import Update
+from telegram.error import Conflict
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -274,6 +275,12 @@ async def handle_free_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Log Telegram bot handler errors without crashing polling."""
+    if isinstance(context.error, Conflict):
+        logger.error(
+            "Telegram polling Conflict detected: another instance is already polling this bot token. "
+            "Stop any local/duplicate copies and ensure numReplicas=1."
+        )
+        return
     logger.error("Telegram bot error: %s", context.error, exc_info=context.error)
 
 
@@ -314,6 +321,15 @@ async def start_telegram_bot() -> Optional[Application]:
             await _application.updater.start_polling(drop_pending_updates=True)
         logger.info("Telegram bot polling started (@MyTaskAgent_Narma_bot).")
         return _application
+    except Conflict as exc:
+        logger.error(
+            "Telegram polling Conflict on startup (%s): another instance is already polling this bot token. "
+            "Stop local/duplicate copies and ensure numReplicas=1.",
+            exc,
+        )
+        _application = None
+        _release_polling_lock()
+        return None
     except Exception as exc:
         logger.error("Failed to start Telegram bot polling: %s", exc)
         _application = None

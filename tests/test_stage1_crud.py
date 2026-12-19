@@ -91,3 +91,14 @@ def test_task_tabs_filtering(client):
     assert "Upcoming task" in upcoming_titles
     assert "Overdue task" in overdue_titles
     assert "Done task" in completed_titles
+
+
+def test_database_path_creates_parent_folder(tmp_path, monkeypatch):
+    nested_db = tmp_path / "data" / "tasks.db"
+    monkeypatch.delenv("DB_PATH", raising=False)
+    monkeypatch.setenv("DATABASE_PATH", str(nested_db))
+    assert not nested_db.parent.exists()
+    db.init_db()
+    assert nested_db.exists()
+    created = db.create_task(title="Volume persistence check")
+    assert created["id"] == 1
