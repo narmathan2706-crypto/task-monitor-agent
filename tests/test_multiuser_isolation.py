@@ -15,10 +15,10 @@ from app.main import app
 class DummyMessage:
     def __init__(self, text: str = ""):
         self.text = text
-        self.replies: list[str] = []
+        self.replies: list[tuple[str, object]] = []
 
-    async def reply_text(self, text: str) -> None:
-        self.replies.append(text)
+    async def reply_text(self, text: str, reply_markup=None) -> None:
+        self.replies.append((text, reply_markup))
 
 
 def _make_update(chat_id: int, text: str = "") -> SimpleNamespace:
@@ -57,11 +57,11 @@ def test_user_a_cannot_read_edit_or_delete_user_b_tasks(multiuser_db):
     # Telegram command isolation
     bob_done = _make_update(200)
     asyncio.run(telegram_bot.cmd_done(bob_done, SimpleNamespace(args=[str(task_a["id"])])))
-    assert "not found" in bob_done.message.replies[0].lower()
+    assert "not found" in bob_done.message.replies[0][0].lower()
 
     bob_del = _make_update(200)
     asyncio.run(telegram_bot.cmd_delete(bob_del, SimpleNamespace(args=[str(task_a["id"])])))
-    assert "not found" in bob_del.message.replies[0].lower()
+    assert "not found" in bob_del.message.replies[0][0].lower()
 
     assert db.get_task(task_a["id"], chat_id="100", db_path=multiuser_db)["status"] == "pending"
 
@@ -74,7 +74,7 @@ def test_timezone_and_deleteaccount_confirmation(multiuser_db):
     db.create_task(title="Bob temp", chat_id="200", db_path=multiuser_db)
     d1 = _make_update(200)
     asyncio.run(telegram_bot.cmd_deleteaccount(d1, SimpleNamespace(args=[])))
-    assert "confirm" in d1.message.replies[0].lower()
+    assert "sure" in d1.message.replies[0][0].lower()
     assert db.get_user("200", db_path=multiuser_db) is not None
 
     d2 = _make_update(200)
@@ -90,7 +90,7 @@ def test_admin_commands_restricted_to_admin(multiuser_db):
 
     admin = _make_update(100)
     asyncio.run(telegram_bot.cmd_stats(admin, SimpleNamespace(args=[])))
-    assert "Total users: 2" in admin.message.replies[0]
+    assert "Total users: 2" in admin.message.replies[0][0]
 
 
 def test_admin_password_protects_dashboard_and_api(multiuser_db, monkeypatch):

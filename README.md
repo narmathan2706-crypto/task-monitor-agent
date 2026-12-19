@@ -6,8 +6,11 @@ A local-first AI task monitor built with **FastAPI**, **SQLite**, **APScheduler*
 - **Task CRUD**: Title, description, priority (`low`/`med`/`high`), due date (`Asia/Kolkata`), and status (`pending`/`in-progress`/`done`).
 - **Natural Language Input**: Type `"Remind me to submit the lab record Friday 5pm"` in the dashboard or Telegram and Gemini parses it into structured JSON (with retry + deterministic fallback).
 - **Public Multi-User Telegram Bot (`@MyTaskAgent_Narma_bot`)**:
-  - Anyone who sends `/start` is registered automatically and only sees/manages their own tasks (`chat_id` isolated).
-  - User commands: `/start`, `/help`, `/myid`, `/timezone <zone>`, `/add <task> | <date time>` (plain parsing, zero AI quota), `/list`, `/today`, `/done <id>`, `/delete <id>`, `/deleteaccount`.
+  - Anyone who sends `/start` or `/menu` gets a button menu (**Add Task**, **Today**, **Upcoming**, **Overdue**, **Done Tasks**, **Settings**) plus a persistent bottom keyboard.
+  - **Add Task flow**: Tap **Add Task**, type in normal language, preview with **Save / Edit time / Cancel** (or **Today evening / Tomorrow morning / Pick date** when no time is given).
+  - **Task lists**: 5 tasks per page with **Next / Back**, and **Done / Snooze / Delete** buttons on every task (no task IDs needed).
+  - **Settings**: **Timezone**, **Quiet hours**, **Daily summary on/off**, and **Delete my account** (with confirmation).
+  - All power-user commands still work: `/start`, `/menu`, `/help`, `/myid`, `/timezone <zone>`, `/add <task> | <date time>`, `/list`, `/today`, `/done <id>`, `/delete <id>`, `/deleteaccount`.
   - Free-text tasks use Gemini AI (rate-limited to 20 msgs/min and 30 AI calls/day per user, max 200 active tasks, max 500 chars/task).
   - Admin commands (`TELEGRAM_CHAT_ID` only): `/stats`, `/block <chat_id>`, `/unblock <chat_id>`, `/broadcast <message>`.
 - **Scheduled Alerts (per user's own timezone)**:

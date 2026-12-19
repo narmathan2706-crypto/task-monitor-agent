@@ -104,10 +104,22 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 last_daily_summary_date TEXT,
                 last_evening_summary_date TEXT,
                 gemini_calls_date TEXT,
-                gemini_calls_count INTEGER NOT NULL DEFAULT 0
+                gemini_calls_count INTEGER NOT NULL DEFAULT 0,
+                daily_summary_enabled INTEGER NOT NULL DEFAULT 1,
+                quiet_hours_start TEXT NOT NULL DEFAULT '',
+                quiet_hours_end TEXT NOT NULL DEFAULT ''
             )
             """
         )
+
+        # Safe migration for user preference columns
+        user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "daily_summary_enabled" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN daily_summary_enabled INTEGER NOT NULL DEFAULT 1")
+        if "quiet_hours_start" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN quiet_hours_start TEXT NOT NULL DEFAULT ''")
+        if "quiet_hours_end" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN quiet_hours_end TEXT NOT NULL DEFAULT ''")
 
         conn.execute(
             """
@@ -233,6 +245,35 @@ def set_user_blocked(chat_id: str | int, blocked: bool, db_path: Optional[Path] 
     cid = str(chat_id).strip()
     with get_connection(db_path) as conn:
         conn.execute("UPDATE users SET is_blocked = ? WHERE chat_id = ?", (1 if blocked else 0, cid))
+        row = conn.execute("SELECT * FROM users WHERE chat_id = ?", (cid,)).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def toggle_daily_summary(chat_id: str | int, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
+    """Toggle a user's daily_summary_enabled setting."""
+    cid = str(chat_id).strip()
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE users SET daily_summary_enabled = CASE WHEN COALESCE(daily_summary_enabled, 1) = 1 THEN 0 ELSE 1 END WHERE chat_id = ?",
+            (cid,),
+        )
+        row = conn.execute("SELECT * FROM users WHERE chat_id = ?", (cid,)).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def set_quiet_hours(
+    chat_id: str | int,
+    start: str,
+    end: str,
+    db_path: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    """Set or clear a user's quiet hours (e.g. '22:00', '07:00', or '', '')."""
+    cid = str(chat_id).strip()
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE users SET quiet_hours_start = ?, quiet_hours_end = ? WHERE chat_id = ?",
+            (start.strip(), end.strip(), cid),
+        )
         row = conn.execute("SELECT * FROM users WHERE chat_id = ?", (cid,)).fetchone()
     return _row_to_dict(row) if row else None
 
