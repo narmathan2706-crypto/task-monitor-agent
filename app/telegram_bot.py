@@ -225,26 +225,26 @@ def _ensure_user(update: Update) -> Optional[dict]:
     return user
 
 
-def _format_task_line(task: dict) -> str:
+def _format_task_line(task: dict, tz_name: Optional[str] = None) -> str:
     status_emoji = {"done": "✅", "in-progress": "🔄", "pending": "⏳"}.get(task["status"], "⏳")
     prio_emoji = {"high": "🔴", "med": "🟡", "low": "🟢"}.get(task["priority"], "🟡")
-    due = task.get("due_date") or "No time"
+    due_disp = db.format_due_display(task.get("due_date"), tz_name=tz_name)
     extra = ""
     if task.get("recurrence"):
         extra += f" 🔁{task['recurrence']}"
     if task.get("tags"):
         extra += " " + " ".join(f"#{tg}" for tg in task["tags"].split(",") if tg)
-    return f"{status_emoji} {prio_emoji} #{task['id']} {task['title']}{extra}\n    🕒 {due}"
+    return f"{status_emoji} {prio_emoji} #{task['id']} {task['title']}{extra}\n    Due: {due_disp}"
 
 
 def _format_draft_preview(draft: dict, tz_name: str) -> str:
     prio_emoji = {"high": "🔴", "med": "🟡", "low": "🟢"}.get(draft.get("priority", "med"), "🟡")
-    due = draft.get("due_date") or "Not set"
+    due_disp = db.format_due_display(draft.get("due_date"), tz_name=tz_name)
     return (
         f"📝 Preview:\n"
         f"• {draft['title']}\n"
         f"• {prio_emoji} Priority: {draft.get('priority', 'med')}\n"
-        f"• 🕒 Due ({tz_name}): {due}"
+        f"• Due: {due_disp}"
     )
 
 
@@ -310,12 +310,38 @@ async def _render_task_page(message, user: dict, tab: str, page: int, edit: bool
 
     total_pages = max(1, (len(tasks) + PAGE_SIZE - 1) // PAGE_SIZE)
     page = max(0, min(page, total_pages - 1))
-    slice_tasks = tasks[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]
+    # Sort by due time within the list (tasks without a due time go last)
+    tasks_sorted = sorted(tasks, key=lambda item: (item.get("due_date") is None, item.get("due_date") or ""))
+    slice_tasks = tasks_sorted[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]
+
+    from datetime import datetime
+    now_local = db.now_in_tz(tz_name)
+    today_date = now_local.date()
+    tomorrow_date = (now_local + timedelta(days=1)).date()
 
     lines = [f"{heading} (page {page + 1}/{total_pages}):"]
     buttons: list[list[InlineKeyboardButton]] = []
+    last_group = None
     for t in slice_tasks:
-        lines.append(_format_task_line(t))
+        group = "Later"
+        if t.get("due_date"):
+            try:
+                raw_d = str(t["due_date"]).replace("Z", "+00:00")
+                dt_local = datetime.fromisoformat(raw_d).astimezone(db.get_zone(tz_name))
+                if dt_local.date() == today_date:
+                    group = f"Today ({db.format_date_short(dt_local)})"
+                elif dt_local.date() == tomorrow_date:
+                    group = f"Tomorrow ({db.format_date_short(dt_local)})"
+                else:
+                    group = f"Later ({db.format_date_short(dt_local)})"
+            except Exception:
+                group = "Later"
+        else:
+            group = "Later (No time set)"
+        if group != last_group:
+            lines.append(f"\n— {group} —")
+            last_group = group
+        lines.append(_format_task_line(t, tz_name=tz_name))
         tid = t["id"]
         if tab != "completed":
             buttons.append([
@@ -488,10 +514,13 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             recurrence=recurrence,
             tags=tags_csv,
         )
+        due_disp = db.format_due_display(created.get("due_date"), tz_name=tz_name)
         rep_note = f"\n🔁 Repeats: {recurrence}" if recurrence else ""
+        no_time_hint = "\nWould you like to add a time?" if not created.get("due_date") else ""
         await update.message.reply_text(
             f"✅ Added #{created['id']}: {created['title']}\n"
-            f"🕒 {created.get('due_date') or 'No deadline'}{rep_note}"
+            f"Priority: {created['priority']}\n"
+            f"Due: {due_disp}{rep_note}{no_time_hint}"
         )
     except ValueError as exc:
         await update.message.reply_text(str(exc))

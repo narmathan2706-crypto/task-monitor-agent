@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from zoneinfo import ZoneInfo
@@ -47,7 +47,7 @@ def now_ist_iso() -> str:
 
 
 def normalize_due_date(due_date: Optional[str], tz_name: Optional[str] = None) -> Optional[str]:
-    """Normalize a due_date string into an ISO-8601 string in the target timezone."""
+    """Normalize a due_date string into a timezone-aware ISO-8601 string in the target timezone."""
     if due_date is None or str(due_date).strip() == "":
         return None
     zone = get_zone(tz_name)
@@ -60,6 +60,76 @@ def normalize_due_date(due_date: Optional[str], tz_name: Optional[str] = None) -
     else:
         parsed = parsed.astimezone(zone)
     return parsed.replace(microsecond=0).isoformat()
+
+
+def _tz_label(dt: datetime, tz_name: Optional[str] = None) -> str:
+    name = (tz_name or "").strip() or DEFAULT_TZ
+    if name == "Asia/Kolkata":
+        return "IST"
+    return dt.tzname() or name
+
+
+def format_date_short(dt: datetime) -> str:
+    """Format a datetime as 'Sat, 19 Dec'."""
+    return f"{dt.strftime('%a')}, {dt.day} {dt.strftime('%b')}"
+
+
+def format_due_display(due_date: Optional[str], tz_name: Optional[str] = None) -> str:
+    """Format a due_date in 12-hour format with timezone, e.g. 'Sat, 19 Dec, 5:00 PM IST'."""
+    if not due_date:
+        return "No time set"
+    zone = get_zone(tz_name)
+    raw = str(due_date).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    local_dt = dt.astimezone(zone)
+    hour12 = local_dt.hour % 12 or 12
+    ampm = "AM" if local_dt.hour < 12 else "PM"
+    tz_lbl = _tz_label(local_dt, tz_name)
+    return f"{format_date_short(local_dt)}, {hour12}:{local_dt.minute:02d} {ampm} {tz_lbl}"
+
+
+def format_duration_human(total_seconds: float) -> str:
+    """Format a positive duration in seconds into simple human words."""
+    mins = max(1, int(round(abs(total_seconds) / 60)))
+    if mins < 60:
+        return f"{mins} minute" if mins == 1 else f"{mins} minutes"
+    hours = mins // 60
+    rem_mins = mins % 60
+    if hours < 24:
+        h_part = f"{hours} hour" if hours == 1 else f"{hours} hours"
+        if rem_mins:
+            m_part = f"{rem_mins} minute" if rem_mins == 1 else f"{rem_mins} minutes"
+            return f"{h_part} {m_part}"
+        return h_part
+    days = hours // 24
+    return f"{days} day" if days == 1 else f"{days} days"
+
+
+def format_time_left(
+    due_date: Optional[str],
+    tz_name: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> str:
+    """Return 'Time left: ...', 'Overdue by ...', or 'No time set'."""
+    if not due_date:
+        return "No time set"
+    zone = get_zone(tz_name)
+    raw = str(due_date).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    local_dt = dt.astimezone(zone)
+    ref = now.astimezone(zone) if now else now_in_tz(tz_name)
+    delta = (local_dt - ref).total_seconds()
+    if delta >= 0:
+        return f"Time left: {format_duration_human(delta)}"
+    return f"Overdue by {format_duration_human(delta)}"
 
 
 def get_db_path() -> Path:
