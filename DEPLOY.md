@@ -16,7 +16,8 @@ Add these environment variables in your host's dashboard (do **not** upload `.en
 | `TELEGRAM_CHAT_ID` | Your Telegram chat ID (e.g. `6396884985`) | Leave empty only if capturing on first `/start` |
 | `GEMINI_API_KEY` | Your Google Gemini API key | Used for NL parsing, chat, summaries |
 | `GEMINI_MODEL` | `gemini-2.5-flash` | Default Gemini model |
-| `TZ` | `Asia/Kolkata` | Ensures consistent IST scheduling |
+| `ADMIN_PASSWORD` | Strong password | Protects web dashboard & REST API (`/health` stays public) |
+| `TZ` | `Asia/Kolkata` | Default server timezone |
 | `DATABASE_PATH` | `/var/data/tasks.db` (Render) or `/data/tasks.db` (Railway) | Must point to your mounted persistent disk/volume |
 
 ---

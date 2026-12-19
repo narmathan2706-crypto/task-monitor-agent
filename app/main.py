@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
+import secrets
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -84,9 +87,33 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Personal Task Monitor AI Agent",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def admin_auth_middleware(request: Request, call_next):
+    """Protect web dashboard and REST API with ADMIN_PASSWORD when configured."""
+    admin_password = os.getenv("ADMIN_PASSWORD", "").strip()
+    if not admin_password or request.url.path == "/health":
+        return await call_next(request)
+
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Basic "):
+        try:
+            decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
+            _, password = decoded.split(":", 1)
+            if secrets.compare_digest(password, admin_password):
+                return await call_next(request)
+        except Exception:
+            pass
+
+    return JSONResponse(
+        status_code=401,
+        content={"detail": "Authentication required"},
+        headers={"WWW-Authenticate": 'Basic realm="Personal Task Monitor Admin"'},
+    )
 
 
 class NaturalTaskRequest(BaseModel):

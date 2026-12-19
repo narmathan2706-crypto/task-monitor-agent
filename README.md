@@ -5,14 +5,20 @@ A local-first AI task monitor built with **FastAPI**, **SQLite**, **APScheduler*
 ## Features
 - **Task CRUD**: Title, description, priority (`low`/`med`/`high`), due date (`Asia/Kolkata`), and status (`pending`/`in-progress`/`done`).
 - **Natural Language Input**: Type `"Remind me to submit the lab record Friday 5pm"` in the dashboard or Telegram and Gemini parses it into structured JSON (with retry + deterministic fallback).
-- **Telegram Bot (`@MyTaskAgent_Narma_bot`)**:
-  - Auto-captures the first user's `TELEGRAM_CHAT_ID` on `/start` when `TELEGRAM_CHAT_ID` is empty, prints it to console, saves it to `.env`, and ignores all other users afterward.
-  - Commands: `/start`, `/add <task> | <date time>`, `/list`, `/today`, `/done <id>`, `/delete <id>`, plus free-text task creation.
-- **Scheduled Alerts (`Asia/Kolkata`)**:
+- **Public Multi-User Telegram Bot (`@MyTaskAgent_Narma_bot`)**:
+  - Anyone who sends `/start` is registered automatically and only sees/manages their own tasks (`chat_id` isolated).
+  - User commands: `/start`, `/help`, `/myid`, `/timezone <zone>`, `/add <task> | <date time>` (plain parsing, zero AI quota), `/list`, `/today`, `/done <id>`, `/delete <id>`, `/deleteaccount`.
+  - Free-text tasks use Gemini AI (rate-limited to 20 msgs/min and 30 AI calls/day per user, max 200 active tasks, max 500 chars/task).
+  - Admin commands (`TELEGRAM_CHAT_ID` only): `/stats`, `/block <chat_id>`, `/unblock <chat_id>`, `/broadcast <message>`.
+- **Scheduled Alerts (per user's own timezone)**:
   - **Every minute**: plain-SQL check for tasks due within **30 minutes** and overdue tasks (re-alerted every **2 hours**, maximum **3 times**), plus 3-day stale task reminders.
-  - **8:00 AM**: Daily summary with Gemini's suggested order of tasks.
-  - **9:00 PM**: List of unfinished tasks.
+  - **8:00 AM** (user local time): Daily summary with Gemini's suggested order of tasks.
+  - **9:00 PM** (user local time): List of unfinished tasks.
   - **Sunday 9:00 AM**: Weekly completed vs. missed report.
+- **Security**:
+  - Set `ADMIN_PASSWORD` to protect the web dashboard and REST API with HTTP Basic Auth (`/health` remains public for uptime monitors).
+  - Never logs message contents or API tokens.
+  - `/start` includes a privacy note and `/deleteaccount` permanently removes all user data.
 - **Web Dashboard**: Tabs for **Today**, **Upcoming**, **Overdue**, and **Completed**, plus AI Chat.
 
 ## Setup

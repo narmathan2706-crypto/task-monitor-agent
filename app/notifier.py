@@ -1,4 +1,4 @@
-"""Desktop and optional Telegram notification dispatcher."""
+"""Desktop and multi-user Telegram notification dispatcher (never logs message content or tokens)."""
 
 from __future__ import annotations
 
@@ -24,37 +24,54 @@ def send_desktop_notification(title: str, message: str) -> bool:
             app_name="Task Monitor AI",
             timeout=8,
         )
-        logger.info("Desktop notification sent: %s", title)
+        logger.info("Desktop notification dispatched.")
         return True
     except Exception as exc:
-        logger.warning("Desktop notification unavailable/failed: %s", exc)
+        logger.debug("Desktop notification unavailable: %s", type(exc).__name__)
         return False
 
 
-def send_telegram_notification(title: str, message: str) -> bool:
-    """Send a Telegram alert if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are configured."""
+def send_telegram_to_chat(chat_id: str | int, title: str, message: str) -> str:
+    """Send a Telegram alert to a specific chat_id. Returns 'sent', 'forbidden', 'unconfigured', or 'error'."""
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id:
-        return False
+    cid = str(chat_id).strip()
+    if not token or not cid:
+        return "unconfigured"
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
-        "chat_id": chat_id,
-        "text": f"{title}\n\n{message}",
+        "chat_id": cid,
+        "text": f"{title}\n\n{message}" if title else message,
     }
     try:
         resp = httpx.post(url, json=payload, timeout=10.0)
+        if getattr(resp, "status_code", 200) == 403:
+            logger.warning("Telegram returned 403 Forbidden for chat_id=%s", cid)
+            return "forbidden"
         resp.raise_for_status()
-        logger.info("Telegram notification sent: %s", title)
-        return True
+        logger.info("Telegram notification sent to chat_id=%s", cid)
+        return "sent"
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 403:
+            logger.warning("Telegram returned 403 Forbidden for chat_id=%s", cid)
+            return "forbidden"
+        logger.warning("Telegram HTTP error for chat_id=%s: status=%s", cid, exc.response.status_code if exc.response else "unknown")
+        return "error"
     except Exception as exc:
-        logger.warning("Telegram notification failed: %s", exc)
+        logger.warning("Telegram notification failed for chat_id=%s: %s", cid, type(exc).__name__)
+        return "error"
+
+
+def send_telegram_notification(title: str, message: str) -> bool:
+    """Send a Telegram alert to the configured admin TELEGRAM_CHAT_ID."""
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not chat_id:
         return False
+    return send_telegram_to_chat(chat_id, title, message) == "sent"
 
 
 def send_notification(title: str, message: str) -> dict[str, bool]:
-    """Dispatch a notification to desktop and optional Telegram channels."""
+    """Dispatch a notification to desktop and admin Telegram channels."""
     desktop_ok = send_desktop_notification(title, message)
     telegram_ok = send_telegram_notification(title, message)
     return {"desktop": desktop_ok, "telegram": telegram_ok}

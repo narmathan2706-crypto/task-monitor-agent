@@ -249,18 +249,29 @@ def _fallback_parse_task(text: str, reference: Optional[datetime] = None) -> dic
     }
 
 
-def parse_natural_task(text: str) -> dict[str, Any]:
+def parse_natural_task(
+    text: str,
+    tz_name: Optional[str] = None,
+    chat_id: Optional[str | int] = None,
+    db_path=None,
+) -> dict[str, Any]:
     """Parse a natural language task description into structured JSON using Gemini + fallback."""
-    now = db.now_ist()
+    now = db.now_in_tz(tz_name)
+    effective_tz = (tz_name or "").strip() or db.DEFAULT_TZ
+
+    if chat_id is not None and not db.consume_gemini_quota(chat_id, db_path=db_path):
+        parsed = _fallback_parse_task(text, reference=now)
+        return {"parsed": parsed, "source": "quota_exceeded"}
+
     prompt = (
         "You are a task parser. Convert the user's natural-language request into a structured task JSON.\n"
-        f"Current date and time in Asia/Kolkata: {now.isoformat()} ({now.strftime('%A')}).\n"
+        f"Current date and time in {effective_tz}: {now.isoformat()} ({now.strftime('%A')}).\n"
         "Rules:\n"
         "- Extract a concise actionable 'title' without date/time filler words.\n"
         "- 'priority' must be one of: low, med, high (default 'med').\n"
         "- 'status' must be one of: pending, in-progress, done (default 'pending').\n"
-        "- Resolve relative dates (e.g. 'Friday 5pm', 'tomorrow', 'next Monday') into an ISO-8601 "
-        "string with +05:30 offset in Asia/Kolkata. If no time is given, default to 17:00:00+05:30.\n"
+        f"- Resolve relative dates (e.g. 'Friday 5pm', 'tomorrow', 'next Monday') into an ISO-8601 "
+        f"string in timezone {effective_tz}. If no time is given, default to 17:00.\n"
         "- If no date is mentioned, set due_date to null.\n\n"
         f"User input: {text}"
     )
@@ -272,7 +283,7 @@ def parse_natural_task(text: str) -> dict[str, Any]:
         source = "fallback"
     else:
         try:
-            parsed["due_date"] = db.normalize_due_date(parsed.get("due_date"))
+            parsed["due_date"] = db.normalize_due_date(parsed.get("due_date"), tz_name=effective_tz)
         except Exception:
             parsed["due_date"] = _fallback_parse_task(text, reference=now)["due_date"]
 
@@ -297,16 +308,18 @@ def _pick_top_priorities(today_tasks: list[dict[str, Any]], overdue_tasks: list[
 def generate_daily_summary(
     today_tasks: list[dict[str, Any]],
     overdue_tasks: list[dict[str, Any]],
+    tz_name: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Generate an 8 AM IST daily briefing covering today's tasks, overdue items, and top 3 priorities."""
+    """Generate an 8 AM daily briefing covering today's tasks, overdue items, and suggested order."""
     top_3 = _pick_top_priorities(today_tasks, overdue_tasks)
-    now = db.now_ist()
+    effective_tz = (tz_name or "").strip() or db.DEFAULT_TZ
+    now = db.now_in_tz(effective_tz)
 
     fallback_lines = [
-        f"Daily Task Summary ({now.strftime('%a, %d %b %Y')} IST)",
+        f"Daily Task Summary ({now.strftime('%a, %d %b %Y')} {effective_tz})",
         f"- Due today: {len(today_tasks)}",
         f"- Overdue: {len(overdue_tasks)}",
-        "Top 3 Priorities:",
+        "Suggested Order (Top Priorities):",
     ]
     if top_3:
         for idx, t in enumerate(top_3, 1):
@@ -325,7 +338,7 @@ def generate_daily_summary(
         }
 
     prompt = (
-        f"Create a crisp, encouraging morning task briefing for {now.strftime('%A, %d %b %Y')} (Asia/Kolkata).\n"
+        f"Create a crisp, encouraging morning task briefing for {now.strftime('%A, %d %b %Y')} ({effective_tz}).\n"
         f"Today's tasks ({len(today_tasks)}): {json.dumps(today_tasks, ensure_ascii=False)}\n"
         f"Overdue tasks ({len(overdue_tasks)}): {json.dumps(overdue_tasks, ensure_ascii=False)}\n"
         f"Top 3 priorities: {json.dumps(top_3, ensure_ascii=False)}\n"
@@ -440,10 +453,16 @@ def _fallback_chat_action(message: str, tasks: list[dict[str, Any]]) -> dict[str
     return {"action": "query_all", "reply": "Here are your current tasks."}
 
 
-def handle_chat_message(message: str, db_path=None) -> dict[str, Any]:
-    """Process a user chat message, optionally mutating tasks, and return structured response."""
-    all_tasks = db.list_tasks(db_path=db_path)
-    now = db.now_ist()
+def handle_chat_message(
+    message: str,
+    chat_id: Optional[str | int] = None,
+    tz_name: Optional[str] = None,
+    db_path=None,
+) -> dict[str, Any]:
+    """Process a user chat message scoped strictly to chat_id, returning structured response."""
+    all_tasks = db.list_tasks(chat_id=chat_id, tz_name=tz_name, db_path=db_path)
+    effective_tz = (tz_name or "").strip() or db.DEFAULT_TZ
+    now = db.now_in_tz(effective_tz)
 
     compact_tasks = [
         {
@@ -458,13 +477,13 @@ def handle_chat_message(message: str, db_path=None) -> dict[str, Any]:
 
     prompt = (
         "You are a personal task assistant. Interpret the user's message against their task list.\n"
-        f"Current time in Asia/Kolkata: {now.isoformat()} ({now.strftime('%A')}).\n"
+        f"Current time in {effective_tz}: {now.isoformat()} ({now.strftime('%A')}).\n"
         f"Tasks: {json.dumps(compact_tasks, ensure_ascii=False)}\n\n"
         "Choose one action:\n"
         "- query_today: user asks what's pending/due today\n"
         "- query_overdue: user asks about overdue/missed tasks\n"
         "- query_all: user asks to list all tasks\n"
-        "- reschedule: user wants to change a task's due_date (set task_id and new_due_date in Asia/Kolkata +05:30)\n"
+        f"- reschedule: user wants to change a task's due_date (set task_id and new_due_date in {effective_tz})\n"
         "- update_status: user wants to mark a task pending/in-progress/done (set task_id and new_status)\n"
         "- create: user wants to add a new task (populate new_task)\n"
         "- answer: general response\n\n"
@@ -486,6 +505,8 @@ def handle_chat_message(message: str, db_path=None) -> dict[str, Any]:
             updated = db.update_task(
                 int(intent["task_id"]),
                 {"due_date": intent["new_due_date"]},
+                chat_id=chat_id,
+                tz_name=effective_tz,
                 db_path=db_path,
             )
             if updated:
@@ -497,6 +518,8 @@ def handle_chat_message(message: str, db_path=None) -> dict[str, Any]:
         updated = db.update_task(
             int(intent["task_id"]),
             {"status": intent["new_status"]},
+            chat_id=chat_id,
+            tz_name=effective_tz,
             db_path=db_path,
         )
         if updated:
@@ -510,19 +533,21 @@ def handle_chat_message(message: str, db_path=None) -> dict[str, Any]:
             priority=nt.get("priority", "med"),
             due_date=nt.get("due_date"),
             status=nt.get("status", "pending"),
+            chat_id=chat_id,
+            tz_name=effective_tz,
             db_path=db_path,
         )
         affected_tasks = [created]
         reply = f"Added task '{created['title']}'."
     elif action == "query_today":
-        affected_tasks = db.list_tasks(tab="today", db_path=db_path)
+        affected_tasks = db.list_tasks(tab="today", chat_id=chat_id, tz_name=effective_tz, db_path=db_path)
         if not affected_tasks:
             reply = "You have no pending tasks due today."
         else:
             titles = ", ".join(t["title"] for t in affected_tasks[:5])
             reply = f"You have {len(affected_tasks)} task(s) due today: {titles}."
     elif action == "query_overdue":
-        affected_tasks = db.list_tasks(tab="overdue", db_path=db_path)
+        affected_tasks = db.list_tasks(tab="overdue", chat_id=chat_id, tz_name=effective_tz, db_path=db_path)
         reply = (
             f"You have {len(affected_tasks)} overdue task(s)."
             if affected_tasks
