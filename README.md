@@ -9,10 +9,11 @@ A local-first AI task monitor built with **FastAPI**, **SQLite**, **APScheduler*
   - Anyone who sends `/start` or `/menu` gets a button menu (**Add Task**, **Today**, **Upcoming**, **Overdue**, **Done Tasks**, **Settings**) plus a persistent bottom keyboard.
   - **Add Task flow**: Tap **Add Task**, type in normal language, preview with **Save / Edit time / Cancel** (or **Today evening / Tomorrow morning / Pick date** when no time is given).
   - **Task lists**: 5 tasks per page with **Next / Back**, and **Done / Snooze / Delete** buttons on every task (no task IDs needed).
-  - **Settings**: **Timezone**, **Quiet hours**, **Daily summary on/off**, and **Delete my account** (with confirmation).
-  - All power-user commands still work: `/start`, `/menu`, `/help`, `/myid`, `/timezone <zone>`, `/add <task> | <date time>`, `/list`, `/today`, `/done <id>`, `/delete <id>`, `/deleteaccount`.
-  - Free-text tasks use Gemini AI (rate-limited to 20 msgs/min and 30 AI calls/day per user, max 200 active tasks, max 500 chars/task).
-  - Admin commands (`TELEGRAM_CHAT_ID` only): `/stats`, `/block <chat_id>`, `/unblock <chat_id>`, `/broadcast <message>`.
+  - **Settings**: **Timezone**, **Quiet hours** (`/quiet 23:00-07:00` holds alerts and sends them after), **Daily summary on/off**, and **Delete my account** (with confirmation).
+  - **Alerts & Rich Input**: Alert messages include **Done / Snooze 10m / Snooze 1h / Tomorrow** buttons. Send a **voice note** (Gemini transcribes & saves) or a **photo** of a timetable/assignment list (Gemini extracts with **Confirm & Save**).
+  - **Power Features**: Recurring tasks (`daily`, `weekly`, `monthly`, `/repeats`), `#tags` & priority sorting (`/tag <name>`), Exam Mode (`/exam <subject> <YYYY-MM-DD>` creates 7d/3d/1d/morning reminders), personal `/stats` (weekly done, overdue, streak), and Sunday 8 PM weekly report.
+  - All power-user commands still work: `/start`, `/menu`, `/help`, `/myid`, `/timezone <zone>`, `/add <task> | <date time>`, `/list`, `/today`, `/done <id>`, `/delete <id>`, `/repeats`, `/tag <name>`, `/exam`, `/quiet`, `/stats`, `/deleteaccount`.
+  - Admin commands (`TELEGRAM_CHAT_ID` only): `/adminstats`, `/block <chat_id>`, `/unblock <chat_id>`, `/broadcast <message>`.
 - **Scheduled Alerts (per user's own timezone)**:
   - **Every minute**: plain-SQL check for tasks due within **30 minutes** and overdue tasks (re-alerted every **2 hours**, maximum **3 times**), plus 3-day stale task reminders.
   - **8:00 AM** (user local time): Daily summary with Gemini's suggested order of tasks.

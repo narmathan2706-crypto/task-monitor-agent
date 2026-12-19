@@ -52,9 +52,17 @@ class ParsedTask(BaseModel):
     priority: Literal["low", "med", "high"] = Field(default="med")
     due_date: Optional[str] = Field(
         default=None,
-        description="ISO-8601 datetime in Asia/Kolkata (+05:30), or null if no deadline mentioned.",
+        description="ISO-8601 datetime in the user's timezone, or null if no deadline mentioned.",
     )
     status: Literal["pending", "in-progress", "done"] = Field(default="pending")
+    recurrence: str = Field(default="", description="Optional: daily, weekly:mon,wed, monthly, or empty.")
+    tags: str = Field(default="", description="Optional comma-separated lowercase tags without #.")
+
+
+class PhotoTaskList(BaseModel):
+    """Structured list of tasks extracted from a photo."""
+
+    tasks: list[ParsedTask] = Field(default_factory=list)
 
 
 class ChatAction(BaseModel):
@@ -563,3 +571,112 @@ def handle_chat_message(
         "tasks": affected_tasks,
         "source": source,
     }
+
+
+def transcribe_voice_to_task(
+    audio_bytes: bytes,
+    mime_type: str = "audio/ogg",
+    tz_name: Optional[str] = None,
+    chat_id: Optional[str | int] = None,
+    db_path=None,
+) -> dict[str, Any]:
+    """Transcribe a voice message using Gemini multimodal and return structured task JSON."""
+    if chat_id is not None and not db.consume_gemini_quota(chat_id, db_path=db_path):
+        return {"parsed": None, "source": "quota_exceeded"}
+
+    client = _get_client()
+    if client is None:
+        return {"parsed": None, "source": "unavailable"}
+
+    effective_tz = (tz_name or "").strip() or db.DEFAULT_TZ
+    now = db.now_in_tz(effective_tz)
+    prompt = (
+        "Listen to this voice message and extract the task the user wants to remember.\n"
+        f"Current date and time in {effective_tz}: {now.isoformat()} ({now.strftime('%A')}).\n"
+        "Return JSON with title, description, priority (low/med/high), due_date (ISO-8601 or null), "
+        "recurrence (daily/weekly:mon,wed/monthly or empty), tags (comma-separated lowercase without #)."
+    )
+    try:
+        response = client.models.generate_content(
+            model=_get_model_name(),
+            contents=[
+                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=ParsedTask,
+                temperature=0.1,
+            ),
+        )
+        parsed = json.loads((response.text or "").strip())
+        if parsed.get("due_date"):
+            parsed["due_date"] = db.normalize_due_date(parsed["due_date"], tz_name=effective_tz)
+        return {"parsed": parsed, "source": "gemini"}
+    except Exception as exc:
+        logger.warning("Gemini voice transcription failed: %s", type(exc).__name__)
+        return {"parsed": None, "source": "error"}
+
+
+def extract_tasks_from_photo(
+    image_bytes: bytes,
+    mime_type: str = "image/jpeg",
+    tz_name: Optional[str] = None,
+    chat_id: Optional[str | int] = None,
+    db_path=None,
+) -> dict[str, Any]:
+    """Extract tasks from a photo (timetable, notice, assignment list) using Gemini Vision."""
+    if chat_id is not None and not db.consume_gemini_quota(chat_id, db_path=db_path):
+        return {"tasks": [], "source": "quota_exceeded"}
+
+    client = _get_client()
+    if client is None:
+        return {"tasks": [], "source": "unavailable"}
+
+    effective_tz = (tz_name or "").strip() or db.DEFAULT_TZ
+    now = db.now_in_tz(effective_tz)
+    prompt = (
+        "Read this image (timetable, notice, or assignment list) and extract all actionable tasks/deadlines.\n"
+        f"Current date and time in {effective_tz}: {now.isoformat()} ({now.strftime('%A')}).\n"
+        "Return JSON with a 'tasks' list. Each item has title, description, priority (low/med/high), "
+        "due_date (ISO-8601 or null), status ('pending'), recurrence (optional), tags (comma-separated lowercase)."
+    )
+    try:
+        response = client.models.generate_content(
+            model=_get_model_name(),
+            contents=[
+                types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=PhotoTaskList,
+                temperature=0.1,
+            ),
+        )
+        data = json.loads((response.text or "").strip())
+        tasks = data.get("tasks", [])
+        for t in tasks:
+            if t.get("due_date"):
+                try:
+                    t["due_date"] = db.normalize_due_date(t["due_date"], tz_name=effective_tz)
+                except Exception:
+                    t["due_date"] = None
+        return {"tasks": tasks, "source": "gemini"}
+    except Exception as exc:
+        logger.warning("Gemini photo extraction failed: %s", type(exc).__name__)
+        return {"tasks": [], "source": "error"}
+
+
+def generate_weekly_motivation(completed_count: int, missed_count: int) -> str:
+    """Return a short Gemini motivation note for the Sunday 8 PM weekly report."""
+    fallback = (
+        "Great work staying on top of your tasks! "
+        if completed_count >= missed_count
+        else "New week, fresh start — break down missed tasks into small wins!"
+    )
+    prompt = (
+        f"Write ONE short, encouraging sentence (max 25 words) for a weekly task report: "
+        f"{completed_count} completed, {missed_count} missed."
+    )
+    return _call_gemini_text(prompt, max_retries=1) or fallback

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -107,7 +108,8 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 gemini_calls_count INTEGER NOT NULL DEFAULT 0,
                 daily_summary_enabled INTEGER NOT NULL DEFAULT 1,
                 quiet_hours_start TEXT NOT NULL DEFAULT '',
-                quiet_hours_end TEXT NOT NULL DEFAULT ''
+                quiet_hours_end TEXT NOT NULL DEFAULT '',
+                last_weekly_report_date TEXT
             )
             """
         )
@@ -120,6 +122,21 @@ def init_db(db_path: Optional[Path] = None) -> None:
             conn.execute("ALTER TABLE users ADD COLUMN quiet_hours_start TEXT NOT NULL DEFAULT ''")
         if "quiet_hours_end" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN quiet_hours_end TEXT NOT NULL DEFAULT ''")
+        if "last_weekly_report_date" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN last_weekly_report_date TEXT")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS held_alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id TEXT NOT NULL,
+                task_id INTEGER,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
 
         conn.execute(
             """
@@ -137,7 +154,9 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 notified_due_soon_at TEXT,
                 notified_overdue_at TEXT,
                 notified_stale_at TEXT,
-                overdue_alert_count INTEGER NOT NULL DEFAULT 0
+                overdue_alert_count INTEGER NOT NULL DEFAULT 0,
+                recurrence TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT ''
             )
             """
         )
@@ -147,6 +166,10 @@ def init_db(db_path: Optional[Path] = None) -> None:
             conn.execute("ALTER TABLE tasks ADD COLUMN overdue_alert_count INTEGER NOT NULL DEFAULT 0")
         if "chat_id" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''")
+        if "recurrence" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN recurrence TEXT NOT NULL DEFAULT ''")
+        if "tags" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN tags TEXT NOT NULL DEFAULT ''")
 
         # Migrate legacy tasks without chat_id to admin TELEGRAM_CHAT_ID if configured
         if admin_chat_id:
@@ -308,8 +331,13 @@ def mark_user_summary_sent(
     local_date: str,
     db_path: Optional[Path] = None,
 ) -> None:
-    """Record the local date for which daily or evening summary was sent."""
-    col = "last_daily_summary_date" if kind == "daily" else "last_evening_summary_date"
+    """Record the local date for which daily, evening, or weekly summary was sent."""
+    col_map = {
+        "daily": "last_daily_summary_date",
+        "evening": "last_evening_summary_date",
+        "weekly": "last_weekly_report_date",
+    }
+    col = col_map.get(kind, "last_daily_summary_date")
     with get_connection(db_path) as conn:
         conn.execute(f"UPDATE users SET {col} = ? WHERE chat_id = ?", (local_date, str(chat_id).strip()))
 
@@ -386,6 +414,8 @@ def create_task(
     status: str = "pending",
     chat_id: Optional[str | int] = None,
     tz_name: Optional[str] = None,
+    recurrence: str = "",
+    tags: str = "",
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Insert a new task scoped to chat_id and return the created record."""
@@ -412,11 +442,23 @@ def create_task(
             """
             INSERT INTO tasks (
                 chat_id, title, description, priority, due_date, status,
-                created_at, updated_at, last_progress_at
+                recurrence, tags, created_at, updated_at, last_progress_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (cid, clean_title, description.strip()[:2000], priority, normalized_due, status, now, now, now),
+            (
+                cid,
+                clean_title,
+                description.strip()[:2000],
+                priority,
+                normalized_due,
+                status,
+                (recurrence or "").strip().lower(),
+                (tags or "").strip().lower(),
+                now,
+                now,
+                now,
+            ),
         )
         task_id = cursor.lastrowid
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -495,9 +537,9 @@ def list_tasks(
         {where_sql}
         ORDER BY
             CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC,
+            CASE priority WHEN 'high' THEN 0 WHEN 'med' THEN 1 ELSE 2 END ASC,
             CASE WHEN due_date IS NULL THEN 1 ELSE 0 END ASC,
             due_date ASC,
-            CASE priority WHEN 'high' THEN 0 WHEN 'med' THEN 1 ELSE 2 END ASC,
             id DESC
     """
 
@@ -793,4 +835,219 @@ def get_weekly_stats(
         "completed": [_row_to_dict(r) for r in completed],
         "missed": [_row_to_dict(r) for r in missed],
         "pending": [_row_to_dict(r) for r in pending],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tags, priority, recurrence, held alerts & personal stats
+# ---------------------------------------------------------------------------
+
+
+def extract_tags_and_priority(text: str) -> tuple[str, str, str]:
+    """Extract #tags and priority words (urgent/high/low) from text.
+
+    Returns (cleaned_text, tags_csv, priority).
+    """
+    tags = sorted({m.lower() for m in re.findall(r"#([a-zA-Z0-9_]+)", text)})
+    priority = "med"
+    if re.search(r"\b(urgent|asap|high\s*priority|critical)\b", text, re.IGNORECASE):
+        priority = "high"
+    elif re.search(r"\b(low\s*priority|low|optional|whenever)\b", text, re.IGNORECASE):
+        priority = "low"
+    cleaned = re.sub(r"\s*#[a-zA-Z0-9_]+", "", text).strip()
+    return cleaned or text.strip(), ",".join(tags), priority
+
+
+def extract_recurrence(text: str) -> str:
+    """Detect simple recurrence patterns in text (daily, weekly:mon,wed, monthly)."""
+    lower = text.lower()
+    if re.search(r"\b(every\s+day|daily)\b", lower):
+        return "daily"
+    if re.search(r"\b(every\s+month|monthly)\b", lower):
+        return "monthly"
+    day_map = {
+        "monday": "mon", "mon": "mon",
+        "tuesday": "tue", "tue": "tue",
+        "wednesday": "wed", "wed": "wed",
+        "thursday": "thu", "thu": "thu",
+        "friday": "fri", "fri": "fri",
+        "saturday": "sat", "sat": "sat",
+        "sunday": "sun", "sun": "sun",
+    }
+    if "every" in lower or "weekly" in lower:
+        found = []
+        for word, code in day_map.items():
+            if re.search(rf"\b{word}\b", lower) and code not in found:
+                found.append(code)
+        if found:
+            return "weekly:" + ",".join(found)
+        return "weekly"
+    return ""
+
+
+def compute_next_due_date(due_date: Optional[str], recurrence: str, tz_name: Optional[str] = None) -> Optional[str]:
+    """Compute the next due_date ISO string for a recurring task."""
+    if not recurrence:
+        return None
+    zone = get_zone(tz_name)
+    if due_date:
+        base = datetime.fromisoformat(normalize_due_date(due_date, tz_name=tz_name))
+    else:
+        base = now_in_tz(tz_name).replace(hour=9, minute=0, second=0, microsecond=0)
+
+    rec = recurrence.strip().lower()
+    if rec == "daily":
+        return (base + timedelta(days=1)).astimezone(zone).isoformat()
+    if rec == "monthly":
+        month = base.month + 1
+        year = base.year + (1 if month > 12 else 0)
+        month = 1 if month > 12 else month
+        day = min(base.day, 28)
+        return base.replace(year=year, month=month, day=day).astimezone(zone).isoformat()
+    if rec.startswith("weekly"):
+        wd_map = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+        if ":" in rec:
+            days = [wd_map[d] for d in rec.split(":", 1)[1].split(",") if d in wd_map]
+            if days:
+                for offset in range(1, 8):
+                    cand = base + timedelta(days=offset)
+                    if cand.weekday() in days:
+                        return cand.astimezone(zone).isoformat()
+        return (base + timedelta(days=7)).astimezone(zone).isoformat()
+    return None
+
+
+def complete_task_and_spawn_next(
+    task_id: int,
+    chat_id: Optional[str | int] = None,
+    tz_name: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    """Mark a task done. If it has a recurrence rule, create the next occurrence."""
+    updated = update_task(task_id, {"status": "done"}, chat_id=chat_id, tz_name=tz_name, db_path=db_path)
+    if not updated:
+        return None, None
+    rec = (updated.get("recurrence") or "").strip()
+    next_task = None
+    if rec:
+        next_due = compute_next_due_date(updated.get("due_date"), rec, tz_name=tz_name)
+        next_task = create_task(
+            title=updated["title"],
+            description=updated.get("description", ""),
+            priority=updated["priority"],
+            due_date=next_due,
+            status="pending",
+            chat_id=updated["chat_id"],
+            tz_name=tz_name,
+            recurrence=rec,
+            tags=updated.get("tags", ""),
+            db_path=db_path,
+        )
+    return updated, next_task
+
+
+def list_recurring_tasks(chat_id: str | int, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
+    """Return all open recurring tasks for a user."""
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE chat_id = ? AND status != 'done' AND recurrence != ''
+            ORDER BY due_date ASC, id DESC
+            """,
+            (str(chat_id).strip(),),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def cancel_recurrence(task_id: int, chat_id: str | int, db_path: Optional[Path] = None) -> bool:
+    """Clear the recurrence rule on a user's task."""
+    with get_connection(db_path) as conn:
+        cursor = conn.execute(
+            "UPDATE tasks SET recurrence = '' WHERE id = ? AND chat_id = ?",
+            (task_id, str(chat_id).strip()),
+        )
+        return cursor.rowcount > 0
+
+
+def list_tasks_by_tag(
+    tag: str,
+    chat_id: str | int,
+    tz_name: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    """Return all tasks for chat_id containing the specified tag."""
+    clean = tag.strip().lstrip("#").lower()
+    if not clean:
+        return []
+    all_tasks = list_tasks(chat_id=chat_id, tz_name=tz_name, db_path=db_path)
+    return [t for t in all_tasks if clean in (t.get("tags") or "").split(",")]
+
+
+def queue_held_alert(
+    chat_id: str | int,
+    title: str,
+    message: str,
+    task_id: Optional[int] = None,
+    db_path: Optional[Path] = None,
+) -> None:
+    """Queue an alert generated during quiet hours to be delivered later."""
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO held_alerts (chat_id, task_id, title, message, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (str(chat_id).strip(), task_id, title, message, now_ist_iso()),
+        )
+
+
+def pop_held_alerts(chat_id: str | int, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
+    """Fetch and delete all queued quiet-hours alerts for a user."""
+    cid = str(chat_id).strip()
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM held_alerts WHERE chat_id = ? ORDER BY id ASC",
+            (cid,),
+        ).fetchall()
+        if rows:
+            conn.execute("DELETE FROM held_alerts WHERE chat_id = ?", (cid,))
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_user_stats(
+    chat_id: str | int,
+    tz_name: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> dict[str, int]:
+    """Return user's tasks done this week, overdue count, and current daily streak."""
+    cid = str(chat_id).strip()
+    now = now_in_tz(tz_name)
+    week_ago = (now - timedelta(days=7)).isoformat()
+
+    with get_connection(db_path) as conn:
+        done_week = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE chat_id = ? AND status = 'done' AND updated_at >= ?",
+            (cid, week_ago),
+        ).fetchone()[0]
+        overdue = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE chat_id = ? AND status != 'done' AND due_date IS NOT NULL AND due_date < ?",
+            (cid, now.isoformat()),
+        ).fetchone()[0]
+        done_rows = conn.execute(
+            "SELECT updated_at FROM tasks WHERE chat_id = ? AND status = 'done' ORDER BY updated_at DESC",
+            (cid,),
+        ).fetchall()
+
+    done_dates = {str(r["updated_at"])[:10] for r in done_rows if r["updated_at"]}
+    streak = 0
+    cursor_day = now.date()
+    while cursor_day.isoformat() in done_dates:
+        streak += 1
+        cursor_day -= timedelta(days=1)
+
+    return {
+        "done_this_week": int(done_week),
+        "overdue_count": int(overdue),
+        "streak_days": streak,
     }

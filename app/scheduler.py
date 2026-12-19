@@ -34,9 +34,31 @@ def _in_quiet_hours(local_now, start_str: str, end_str: str) -> bool:
     return cur >= start_m or cur < end_m
 
 
-def _dispatch_to_user(chat_id: str, title: str, message: str, db_path: Optional[Path] = None) -> str:
+def build_alert_markup(task_id: int) -> dict[str, Any]:
+    """Build Telegram inline keyboard JSON for task alert messages."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "✅ Done", "callback_data": f"alert:done:{task_id}"},
+                {"text": "💤 Snooze 10m", "callback_data": f"alert:snooze10:{task_id}"},
+            ],
+            [
+                {"text": "⏰ Snooze 1h", "callback_data": f"alert:snooze60:{task_id}"},
+                {"text": "📅 Tomorrow", "callback_data": f"alert:tomorrow:{task_id}"},
+            ],
+        ]
+    }
+
+
+def _dispatch_to_user(
+    chat_id: str,
+    title: str,
+    message: str,
+    reply_markup: Optional[dict[str, Any]] = None,
+    db_path: Optional[Path] = None,
+) -> str:
     """Send a Telegram alert to one user; mark inactive on 403 Forbidden."""
-    status = notifier.send_telegram_to_chat(chat_id, title, message)
+    status = notifier.send_telegram_to_chat(chat_id, title, message, reply_markup=reply_markup)
     if status == "forbidden":
         logger.warning("User chat_id=%s blocked the bot; marking inactive.", chat_id)
         db.mark_user_inactive(chat_id, db_path=db_path)
@@ -102,10 +124,33 @@ def run_monitoring_cycle(
             )
             stale = db.find_stale_tasks(days=3, chat_id=cid, db_path=db_path)
 
-            if not quiet:
+            if quiet:
+                # Hold alerts during quiet hours to send after the window ends
                 for task in due_soon:
                     msg = f"Due within 30 mins: '{task['title']}' (due {task['due_date']}, priority {task['priority']})"
-                    status = _dispatch_to_user(cid, "Task Due in 30 Minutes", msg, db_path=db_path)
+                    db.queue_held_alert(cid, "Task Due in 30 Minutes", msg, task_id=task["id"], db_path=db_path)
+                    db.mark_notified(task["id"], "due_soon", db_path=db_path)
+                for task in overdue:
+                    attempt = int(task.get("overdue_alert_count") or 0) + 1
+                    msg = f"Overdue (alert {attempt}/3): '{task['title']}' (was due {task['due_date']}, priority {task['priority']})"
+                    db.queue_held_alert(cid, "Task Overdue", msg, task_id=task["id"], db_path=db_path)
+                    db.mark_notified(task["id"], "overdue", db_path=db_path)
+                for task in stale:
+                    msg = f"No progress for 3+ days: '{task['title']}' (last progress {task['last_progress_at']})"
+                    db.queue_held_alert(cid, "Stale Task Reminder", msg, task_id=task["id"], db_path=db_path)
+                    db.mark_notified(task["id"], "stale", db_path=db_path)
+            else:
+                # Flush any alerts held during quiet hours
+                held = db.pop_held_alerts(cid, db_path=db_path)
+                for item in held:
+                    markup = build_alert_markup(item["task_id"]) if item.get("task_id") else None
+                    status = _dispatch_to_user(cid, f"(Held) {item['title']}", item["message"], reply_markup=markup, db_path=db_path)
+                    if status == "forbidden":
+                        raise StopIteration()
+
+                for task in due_soon:
+                    msg = f"Due within 30 mins: '{task['title']}' (due {task['due_date']}, priority {task['priority']})"
+                    status = _dispatch_to_user(cid, "Task Due in 30 Minutes", msg, reply_markup=build_alert_markup(task["id"]), db_path=db_path)
                     db.mark_notified(task["id"], "due_soon", db_path=db_path)
                     if status == "forbidden":
                         raise StopIteration()
@@ -116,14 +161,14 @@ def run_monitoring_cycle(
                         f"Overdue (alert {attempt}/3): '{task['title']}' "
                         f"(was due {task['due_date']}, priority {task['priority']})"
                     )
-                    status = _dispatch_to_user(cid, "Task Overdue", msg, db_path=db_path)
+                    status = _dispatch_to_user(cid, "Task Overdue", msg, reply_markup=build_alert_markup(task["id"]), db_path=db_path)
                     db.mark_notified(task["id"], "overdue", db_path=db_path)
                     if status == "forbidden":
                         raise StopIteration()
 
                 for task in stale:
                     msg = f"No progress for 3+ days: '{task['title']}' (last progress {task['last_progress_at']})"
-                    status = _dispatch_to_user(cid, "Stale Task Reminder", msg, db_path=db_path)
+                    status = _dispatch_to_user(cid, "Stale Task Reminder", msg, reply_markup=build_alert_markup(task["id"]), db_path=db_path)
                     db.mark_notified(task["id"], "stale", db_path=db_path)
                     if status == "forbidden":
                         raise StopIteration()
@@ -132,7 +177,7 @@ def run_monitoring_cycle(
                 all_overdue.extend(overdue)
                 all_stale.extend(stale)
 
-            # Per-user timezone 8:00 AM daily summary and 9:00 PM unfinished list
+            # Per-user timezone 8:00 AM daily summary, 9:00 PM unfinished list, and Sunday 8:00 PM weekly report
             summary_enabled = bool(user.get("daily_summary_enabled", 1))
             if summary_enabled and not quiet and local_now.hour == 8 and user.get("last_daily_summary_date") != local_date:
                 today_tasks = db.list_tasks(tab="today", chat_id=cid, tz_name=tz_name, db_path=db_path)
@@ -143,7 +188,7 @@ def run_monitoring_cycle(
                 if status == "forbidden":
                     continue
 
-            if local_now.hour == 21 and user.get("last_evening_summary_date") != local_date:
+            if not quiet and local_now.hour == 21 and user.get("last_evening_summary_date") != local_date:
                 unfinished = [
                     t for t in db.list_tasks(chat_id=cid, tz_name=tz_name, db_path=db_path)
                     if t["status"] != "done"
@@ -157,6 +202,19 @@ def run_monitoring_cycle(
                     text = "All tasks are completed for today! Great job."
                 _dispatch_to_user(cid, "9 PM Unfinished Tasks", text, db_path=db_path)
                 db.mark_user_summary_sent(cid, "evening", local_date, db_path=db_path)
+
+            if not quiet and local_now.weekday() == 6 and local_now.hour == 20 and user.get("last_weekly_report_date") != local_date:
+                stats = db.get_weekly_stats(chat_id=cid, db_path=db_path)
+                done_c = len(stats["completed"])
+                missed_c = len(stats["missed"])
+                motivation = agent.generate_weekly_motivation(done_c, missed_c)
+                report_text = (
+                    f"Completed this week: {done_c}\n"
+                    f"Missed / overdue: {missed_c}\n\n"
+                    f"{motivation}"
+                )
+                _dispatch_to_user(cid, "Weekly Report (Sunday 8 PM)", report_text, db_path=db_path)
+                db.mark_user_summary_sent(cid, "weekly", local_date, db_path=db_path)
         except StopIteration:
             continue
         except Exception as exc:

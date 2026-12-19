@@ -85,11 +85,11 @@ def test_timezone_and_deleteaccount_confirmation(multiuser_db):
 
 def test_admin_commands_restricted_to_admin(multiuser_db):
     non_admin = _make_update(200)
-    asyncio.run(telegram_bot.cmd_stats(non_admin, SimpleNamespace(args=[])))
+    asyncio.run(telegram_bot.cmd_adminstats(non_admin, SimpleNamespace(args=[])))
     assert non_admin.message.replies == []
 
     admin = _make_update(100)
-    asyncio.run(telegram_bot.cmd_stats(admin, SimpleNamespace(args=[])))
+    asyncio.run(telegram_bot.cmd_adminstats(admin, SimpleNamespace(args=[])))
     assert "Total users: 2" in admin.message.replies[0][0]
 
 

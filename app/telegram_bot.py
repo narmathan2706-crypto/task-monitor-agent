@@ -229,7 +229,12 @@ def _format_task_line(task: dict) -> str:
     status_emoji = {"done": "✅", "in-progress": "🔄", "pending": "⏳"}.get(task["status"], "⏳")
     prio_emoji = {"high": "🔴", "med": "🟡", "low": "🟢"}.get(task["priority"], "🟡")
     due = task.get("due_date") or "No time"
-    return f"{status_emoji} {prio_emoji} #{task['id']} {task['title']}\n    🕒 {due}"
+    extra = ""
+    if task.get("recurrence"):
+        extra += f" 🔁{task['recurrence']}"
+    if task.get("tags"):
+        extra += " " + " ".join(f"#{tg}" for tg in task["tags"].split(",") if tg)
+    return f"{status_emoji} {prio_emoji} #{task['id']} {task['title']}{extra}\n    🕒 {due}"
 
 
 def _format_draft_preview(draft: dict, tz_name: str) -> str:
@@ -247,14 +252,20 @@ def _help_text() -> str:
     return (
         "Commands (for power users):\n"
         "/start or /menu - Show buttons\n"
-        "/add <task> | <date time> - Quick add\n"
-        "/list - Pending tasks\n"
+        "/add <task> | <date time> - Quick add (supports #tags, urgent/high/low, daily/weekly/monthly)\n"
+        "/list - Pending tasks (sorted by priority)\n"
         "/today - Today's tasks\n"
         "/done <id> - Mark done\n"
         "/delete <id> - Delete task\n"
+        "/repeats - List & cancel recurring tasks\n"
+        "/tag <name> - Filter tasks by #tag\n"
+        "/exam <subject> <YYYY-MM-DD> - Add exam + 7d/3d/1d/morning reminders\n"
+        "/quiet 23:00-07:00 (or /quiet off) - Set quiet hours\n"
+        "/stats - Your weekly stats & streak\n"
         "/timezone <zone> - Set timezone\n"
         "/myid - Show chat ID\n"
-        "/deleteaccount - Delete your data"
+        "/deleteaccount - Delete your data\n\n"
+        "You can also send a voice note or a photo of a timetable/assignment list!"
     )
 
 
@@ -459,6 +470,8 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     else:
         title_part, date_part = raw, ""
     tz_name = user["timezone"]
+    cleaned_title, tags_csv, priority = db.extract_tags_and_priority(title_part)
+    recurrence = db.extract_recurrence(raw)
     due_iso: Optional[str] = None
     if date_part:
         try:
@@ -466,12 +479,119 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:
             due_iso, _ = agent._resolve_relative_date(date_part, reference=db.now_in_tz(tz_name))
     try:
-        created = db.create_task(title=title_part, due_date=due_iso, chat_id=user["chat_id"], tz_name=tz_name)
+        created = db.create_task(
+            title=cleaned_title,
+            priority=priority,
+            due_date=due_iso,
+            chat_id=user["chat_id"],
+            tz_name=tz_name,
+            recurrence=recurrence,
+            tags=tags_csv,
+        )
+        rep_note = f"\n🔁 Repeats: {recurrence}" if recurrence else ""
         await update.message.reply_text(
-            f"✅ Added #{created['id']}: {created['title']}\n🕒 {created.get('due_date') or 'No deadline'}"
+            f"✅ Added #{created['id']}: {created['title']}\n"
+            f"🕒 {created.get('due_date') or 'No deadline'}{rep_note}"
         )
     except ValueError as exc:
         await update.message.reply_text(str(exc))
+
+
+async def cmd_repeats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = await _guard_and_limit(update)
+    if not user or not update.message:
+        return
+    items = db.list_recurring_tasks(user["chat_id"])
+    if not items:
+        await update.message.reply_text("No recurring tasks set.", reply_markup=build_main_menu_keyboard())
+        return
+    lines = ["🔁 Recurring Tasks:"]
+    buttons = []
+    for t in items[:15]:
+        lines.append(f"• #{t['id']} {t['title']} ({t['recurrence']})")
+        buttons.append([InlineKeyboardButton(f"❌ Cancel repeat #{t['id']}", callback_data=f"rep:cancel:{t['id']}")])
+    buttons.append([InlineKeyboardButton("⬅️ Main Menu", callback_data="menu")])
+    await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def cmd_tag(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = await _guard_and_limit(update)
+    if not user or not update.message:
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /tag <name> (e.g. /tag math)")
+        return
+    tag_name = context.args[0].strip().lstrip("#").lower()
+    tasks = db.list_tasks_by_tag(tag_name, chat_id=user["chat_id"], tz_name=user["timezone"])
+    if not tasks:
+        await update.message.reply_text(f"No tasks found with #{tag_name}.")
+        return
+    lines = [f"🏷 Tasks with #{tag_name}:"] + [_format_task_line(t) for t in tasks[:15]]
+    await update.message.reply_text("\n".join(lines))
+
+
+async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /exam <subject> <YYYY-MM-DD> creating exam + 7d/3d/1d/morning reminders."""
+    user = await _guard_and_limit(update)
+    if not user or not update.message:
+        return
+    if len(context.args) < 2:
+        await update.message.reply_text("Usage: /exam <subject> <YYYY-MM-DD>\nExample: /exam Math 2026-12-30")
+        return
+    date_str = context.args[-1].strip()
+    subject = " ".join(context.args[:-1]).strip()
+    tz_name = user["timezone"]
+    try:
+        exam_dt = db.normalize_due_date(f"{date_str}T09:00:00", tz_name=tz_name)
+    except Exception:
+        await update.message.reply_text("Invalid date. Use YYYY-MM-DD (e.g. 2026-12-30).")
+        return
+
+    from datetime import datetime
+    base_dt = datetime.fromisoformat(exam_dt)
+    now = db.now_in_tz(tz_name)
+    created_count = 0
+    for days_before, label in ((7, "7 days left"), (3, "3 days left"), (1, "1 day left"), (0, "Exam morning!")):
+        rem_dt = base_dt - timedelta(days=days_before)
+        if rem_dt.date() < now.date():
+            continue
+        db.create_task(
+            title=f"📚 {subject} Exam — {label}",
+            priority="high",
+            due_date=rem_dt.isoformat(),
+            chat_id=user["chat_id"],
+            tz_name=tz_name,
+            tags=f"exam,{subject.lower().replace(' ', '_')}",
+        )
+        created_count += 1
+    await update.message.reply_text(
+        f"✅ Exam Mode set for {subject} ({date_str})!\n"
+        f"Created {created_count} reminder(s): 7d, 3d, 1d, and exam morning."
+    )
+
+
+async def cmd_quiet(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /quiet 23:00-07:00 or /quiet off."""
+    user = await _guard_and_limit(update)
+    if not user or not update.message:
+        return
+    if not context.args:
+        qs = user.get("quiet_hours_start", "")
+        qe = user.get("quiet_hours_end", "")
+        status = f"{qs}-{qe}" if qs and qe else "OFF"
+        await update.message.reply_text(f"🌙 Quiet hours: {status}\nUsage: /quiet 23:00-07:00 or /quiet off")
+        return
+    arg = context.args[0].strip().lower()
+    if arg == "off":
+        db.set_quiet_hours(user["chat_id"], "", "")
+        await update.message.reply_text("🔔 Quiet hours turned OFF.")
+        return
+    if "-" not in arg or arg.count(":") < 2:
+        await update.message.reply_text("Usage: /quiet 23:00-07:00 or /quiet off")
+        return
+    start, end = [p.strip() for p in arg.split("-", 1)]
+    db.set_quiet_hours(user["chat_id"], start, end)
+    await update.message.reply_text(f"🌙 Quiet hours set to {start}-{end}. Held alerts will be sent after.")
 
 
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -495,11 +615,16 @@ async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args or not context.args[0].isdigit():
         await update.message.reply_text("Usage: /done <task_id>")
         return
-    updated = db.update_task(int(context.args[0]), {"status": "done"}, chat_id=user["chat_id"], tz_name=user["timezone"])
+    updated, next_task = db.complete_task_and_spawn_next(
+        int(context.args[0]), chat_id=user["chat_id"], tz_name=user["timezone"]
+    )
     if not updated:
         await update.message.reply_text("Task not found.")
         return
-    await update.message.reply_text(f"✅ Done: #{updated['id']} {updated['title']}")
+    msg = f"✅ Done: #{updated['id']} {updated['title']}"
+    if next_task:
+        msg += f"\n🔁 Next scheduled: #{next_task['id']} ({next_task.get('due_date')})"
+    await update.message.reply_text(msg)
 
 
 async def cmd_delete(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -548,11 +673,73 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _render_task_page(query.message, user, tab=tab, page=int(page_str), edit=True)
         return
 
+    if data.startswith("alert:"):
+        _, action, tid_str = data.split(":", 2)
+        tid = int(tid_str)
+        now = db.now_in_tz(tz_name)
+        if action == "done":
+            updated, next_task = db.complete_task_and_spawn_next(tid, chat_id=cid, tz_name=tz_name)
+            if not updated:
+                await query.message.edit_text("Task not found.")
+                return
+            reply = f"✅ Done: {updated['title']}"
+            if next_task:
+                reply += f"\n🔁 Next: {next_task.get('due_date')}"
+            await query.message.edit_text(reply)
+        elif action == "snooze10":
+            new_due = (now + timedelta(minutes=10)).isoformat()
+            updated = db.update_task(tid, {"due_date": new_due}, chat_id=cid, tz_name=tz_name)
+            await query.message.edit_text(f"💤 Snoozed 10m: {updated['title'] if updated else tid}\n🕒 {new_due}")
+        elif action == "snooze60":
+            new_due = (now + timedelta(hours=1)).isoformat()
+            updated = db.update_task(tid, {"due_date": new_due}, chat_id=cid, tz_name=tz_name)
+            await query.message.edit_text(f"⏰ Snoozed 1h: {updated['title'] if updated else tid}\n🕒 {new_due}")
+        elif action == "tomorrow":
+            new_due = (now + timedelta(days=1)).replace(hour=9, minute=0, second=0).isoformat()
+            updated = db.update_task(tid, {"due_date": new_due}, chat_id=cid, tz_name=tz_name)
+            await query.message.edit_text(f"📅 Moved to tomorrow 9 AM: {updated['title'] if updated else tid}")
+        return
+
+    if data.startswith("rep:cancel:"):
+        tid = int(data.split(":", 2)[2])
+        ok = db.cancel_recurrence(tid, chat_id=cid)
+        await query.message.edit_text("🔁 Recurrence cancelled." if ok else "Task not found.")
+        return
+
+    if data == "photo:confirm":
+        state = _user_states.pop(cid, None)
+        if not state or "photo_tasks" not in state:
+            await query.message.edit_text("No pending photo tasks found.")
+            return
+        saved = 0
+        for pt in state["photo_tasks"]:
+            try:
+                db.create_task(
+                    title=pt["title"][: db.MAX_TASK_CHARS],
+                    description=pt.get("description", ""),
+                    priority=pt.get("priority", "med"),
+                    due_date=pt.get("due_date"),
+                    chat_id=cid,
+                    tz_name=tz_name,
+                    recurrence=pt.get("recurrence", ""),
+                    tags=pt.get("tags", ""),
+                )
+                saved += 1
+            except ValueError:
+                break
+        await query.message.edit_text(f"✅ Saved {saved} task(s) from photo!", reply_markup=build_main_menu_keyboard())
+        return
+
+    if data == "photo:cancel":
+        _user_states.pop(cid, None)
+        await query.message.edit_text("❌ Photo import cancelled.", reply_markup=build_main_menu_keyboard())
+        return
+
     if data.startswith("task:"):
         _, action, tid_str, tab, page_str = data.split(":", 4)
         tid = int(tid_str)
         if action == "done":
-            db.update_task(tid, {"status": "done"}, chat_id=cid, tz_name=tz_name)
+            db.complete_task_and_spawn_next(tid, chat_id=cid, tz_name=tz_name)
         elif action == "del":
             db.delete_task(tid, chat_id=cid)
         elif action == "snooze":
@@ -769,17 +956,112 @@ async def handle_free_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await update.message.reply_text("👋 Here's your menu:", reply_markup=build_main_menu_keyboard())
 
 
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Transcribe a voice message with Gemini and save it as a task."""
+    user = await _guard_and_limit(update)
+    if not user or not update.message:
+        return
+    media = update.message.voice or update.message.audio
+    if not media:
+        return
+    try:
+        tg_file = await media.get_file()
+        audio_bytes = bytes(await tg_file.download_as_bytearray())
+        result = agent.transcribe_voice_to_task(
+            audio_bytes,
+            mime_type=getattr(media, "mime_type", None) or "audio/ogg",
+            tz_name=user["timezone"],
+            chat_id=user["chat_id"],
+        )
+        if result["source"] == "quota_exceeded":
+            await update.message.reply_text("⏳ Daily AI limit reached (30/day). Use /add today!")
+            return
+        parsed = result.get("parsed")
+        if not parsed:
+            await update.message.reply_text("🤔 Couldn't understand that voice note. Try again or use /add.")
+            return
+        created = db.create_task(
+            title=parsed["title"][: db.MAX_TASK_CHARS],
+            description=parsed.get("description", ""),
+            priority=parsed.get("priority", "med"),
+            due_date=parsed.get("due_date"),
+            chat_id=user["chat_id"],
+            tz_name=user["timezone"],
+            recurrence=parsed.get("recurrence", ""),
+            tags=parsed.get("tags", ""),
+        )
+        await update.message.reply_text(
+            f"🎙 Saved voice task #{created['id']}:\n"
+            f"• {created['title']}\n"
+            f"• 🕒 {created.get('due_date') or 'No time'}"
+        )
+    except Exception as exc:
+        logger.error("Voice handler error for chat_id=%s: %s", user["chat_id"], type(exc).__name__)
+        await update.message.reply_text("Sorry, couldn't process that voice message.")
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Read a photo (timetable/notice/list) with Gemini and ask for Confirm before saving."""
+    user = await _guard_and_limit(update)
+    if not user or not update.message or not update.message.photo:
+        return
+    try:
+        photo = update.message.photo[-1]
+        tg_file = await photo.get_file()
+        img_bytes = bytes(await tg_file.download_as_bytearray())
+        result = agent.extract_tasks_from_photo(
+            img_bytes,
+            mime_type="image/jpeg",
+            tz_name=user["timezone"],
+            chat_id=user["chat_id"],
+        )
+        if result["source"] == "quota_exceeded":
+            await update.message.reply_text("⏳ Daily AI limit reached (30/day). Use /add today!")
+            return
+        tasks = result.get("tasks") or []
+        if not tasks:
+            await update.message.reply_text("🤔 Couldn't find any tasks in that photo.")
+            return
+        _user_states[user["chat_id"]] = {"mode": "photo_confirm", "photo_tasks": tasks[:20]}
+        lines = [f"📸 Found {len(tasks)} task(s):"]
+        for idx, t in enumerate(tasks[:10], 1):
+            lines.append(f"{idx}. {t['title']} ({t.get('due_date') or 'no time'})")
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ Confirm & Save", callback_data="photo:confirm"),
+                InlineKeyboardButton("❌ Cancel", callback_data="photo:cancel"),
+            ]
+        ])
+        await update.message.reply_text("\n".join(lines), reply_markup=kb)
+    except Exception as exc:
+        logger.error("Photo handler error for chat_id=%s: %s", user["chat_id"], type(exc).__name__)
+        await update.message.reply_text("Sorry, couldn't read that photo.")
+
+
 # ---------------------------------------------------------------------------
-# Admin commands (TELEGRAM_CHAT_ID only)
+# Stats (personal) & Admin commands (TELEGRAM_CHAT_ID only)
 # ---------------------------------------------------------------------------
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = await _guard_and_limit(update)
+    if not user or not update.message:
+        return
+    s = db.get_user_stats(user["chat_id"], tz_name=user["timezone"])
+    await update.message.reply_text(
+        "📊 Your Stats:\n"
+        f"• ✅ Done this week: {s['done_this_week']}\n"
+        f"• ⚠️ Overdue: {s['overdue_count']}\n"
+        f"• 🔥 Streak: {s['streak_days']} day(s)"
+    )
+
+
+async def cmd_adminstats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update) or not update.message:
         return
     stats = db.get_admin_stats()
     await update.message.reply_text(
-        "📊 Bot Stats:\n"
+        "Bot Stats:\n"
         f"- Total users: {stats['total_users']}\n"
         f"- Active today: {stats['active_today']}\n"
         f"- Total tasks: {stats['total_tasks']}\n"
@@ -852,11 +1134,18 @@ def build_application(token: str) -> Application:
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("done", cmd_done))
     app.add_handler(CommandHandler("delete", cmd_delete))
+    app.add_handler(CommandHandler("repeats", cmd_repeats))
+    app.add_handler(CommandHandler("tag", cmd_tag))
+    app.add_handler(CommandHandler("exam", cmd_exam))
+    app.add_handler(CommandHandler("quiet", cmd_quiet))
     app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("adminstats", cmd_adminstats))
     app.add_handler(CommandHandler("block", cmd_block))
     app.add_handler(CommandHandler("unblock", cmd_unblock))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_free_text))
     app.add_error_handler(_on_error)
     return app

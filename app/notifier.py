@@ -31,7 +31,12 @@ def send_desktop_notification(title: str, message: str) -> bool:
         return False
 
 
-def send_telegram_to_chat(chat_id: str | int, title: str, message: str) -> str:
+def send_telegram_to_chat(
+    chat_id: str | int,
+    title: str,
+    message: str,
+    reply_markup: dict | None = None,
+) -> str:
     """Send a Telegram alert to a specific chat_id. Returns 'sent', 'forbidden', 'unconfigured', or 'error'."""
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     cid = str(chat_id).strip()
@@ -39,10 +44,12 @@ def send_telegram_to_chat(chat_id: str | int, title: str, message: str) -> str:
         return "unconfigured"
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
+    payload: dict = {
         "chat_id": cid,
         "text": f"{title}\n\n{message}" if title else message,
     }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
     try:
         resp = httpx.post(url, json=payload, timeout=10.0)
         if getattr(resp, "status_code", 200) == 403:
